@@ -11,6 +11,7 @@ static class Program
     static int Main(string[] args)
     {
         if (args.Contains("--selftest")) return SelfTest.Run();
+        Updater.DeleteOldExe();
         ApplicationConfiguration.Initialize();
         Application.Run(new MainForm(Store.DefaultPath));
         return 0;
@@ -23,6 +24,7 @@ public class Connection
     public string Host { get; set; } = "";
     public string Username { get; set; } = "";
     public string Password { get; set; } = ""; // DPAPI-encrypted (current Windows user), base64
+    public string Category { get; set; } = ""; // optional heading in the list, e.g. Home or Work
 }
 
 static class Secret
@@ -132,6 +134,60 @@ static class CredMan
     }
 }
 
+// Installs this repo's latest GitHub release over the running exe, only when the user asks.
+static class Updater
+{
+    public record Release(Version Version, string Url, string Sha256);
+
+    static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(10), DefaultRequestHeaders = { { "User-Agent", "RdpManager" } } };
+    static readonly string Exe = Environment.ProcessPath!; // read before the swap renames the running file
+
+    public static Version Current => typeof(Updater).Assembly.GetName().Version!;
+
+    public static async Task<Release> GetLatest()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        return Parse(await Http.GetStringAsync("https://api.github.com/repos/mattddeveloper/remote-desktop/releases/latest", timeout.Token));
+    }
+
+    public static Release Parse(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var asset = doc.RootElement.GetProperty("assets").EnumerateArray().Single(a => a.GetProperty("name").GetString()!.EndsWith("-win-x64.exe"));
+        var digest = asset.GetProperty("digest").GetString() ?? "";
+        if (!digest.StartsWith("sha256:")) throw new InvalidDataException("The release has no SHA-256 checksum.");
+        return new(Version.Parse(doc.RootElement.GetProperty("tag_name").GetString()!.TrimStart('v')),
+            asset.GetProperty("browser_download_url").GetString()!, digest["sha256:".Length..]);
+    }
+
+    public static async Task InstallAndRestart(Release release)
+    {
+        var bytes = await Http.GetByteArrayAsync(release.Url);
+        // A single-file app loads its assemblies from its own exe on demand, so load what the restart needs before the swap.
+        Process.GetCurrentProcess().Dispose();
+        var restart = new ProcessStartInfo(Exe);
+        Swap(Exe, bytes, release.Sha256);
+        Process.Start(restart);
+        Environment.Exit(0);
+    }
+
+    public static void Swap(string exe, byte[] bytes, string sha256)
+    {
+        if (!Convert.ToHexString(SHA256.HashData(bytes)).Equals(sha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("The download doesn't match GitHub's checksum. Nothing was changed.");
+        File.WriteAllBytes(exe + ".new", bytes);
+        File.Move(exe, exe + ".old", overwrite: true); // Windows lets a running exe be renamed, but not overwritten
+        try { File.Move(exe + ".new", exe); }
+        catch { File.Move(exe + ".old", exe); throw; }
+    }
+
+    public static void DeleteOldExe()
+    {
+        try { File.Delete(Exe + ".old"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // still closing: goes on the next start
+    }
+}
+
 class MainForm : Form
 {
     readonly string path;
@@ -152,7 +208,7 @@ class MainForm : Form
         list.KeyDown += (_, e) => { if (e.KeyCode == Keys.Delete) Delete(); };
 
         var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(6) };
-        foreach (var (label, action) in new (string, Action)[] { ("&Connect", Connect), ("&Add...", Add), ("&Edit...", Edit), ("&Delete", Delete) })
+        foreach (var (label, action) in new (string, Action)[] { ("&Connect", Connect), ("&Add...", Add), ("&Edit...", Edit), ("&Delete", Delete), ("Check for &updates...", CheckForUpdates) })
         {
             var b = new Button { Text = label, AutoSize = true };
             b.Click += (_, _) => action();
@@ -181,12 +237,26 @@ class MainForm : Form
 
     Connection? Selected => list.SelectedItems.Count > 0 ? (Connection)list.SelectedItems[0].Tag! : null;
 
+    // Categories A-Z with uncategorized last; "work" and "Work" are the same category.
+    public static IEnumerable<IGrouping<string, Connection>> ByCategory(IEnumerable<Connection> items) =>
+        items.GroupBy(c => c.Category, StringComparer.CurrentCultureIgnoreCase)
+            .OrderBy(g => g.Key.Length == 0).ThenBy(g => g.Key, StringComparer.CurrentCultureIgnoreCase);
+
+    string[] Categories => [.. ByCategory(items).Select(g => g.Key).Where(k => k.Length > 0)];
+
     void Reload()
     {
         items.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase));
         list.BeginUpdate();
         list.Items.Clear();
-        foreach (var c in items) list.Items.Add(new ListViewItem([c.Name, c.Host, c.Username]) { Tag = c });
+        list.Groups.Clear();
+        list.ShowGroups = Categories.Length > 0; // plain list until a category is used
+        foreach (var g in ByCategory(items))
+        {
+            var group = new ListViewGroup(g.Key.Length > 0 ? g.Key : "Uncategorized");
+            list.Groups.Add(group);
+            foreach (var c in g) list.Items.Add(new ListViewItem([c.Name, c.Host, c.Username], group) { Tag = c });
+        }
         list.EndUpdate();
     }
 
@@ -200,14 +270,14 @@ class MainForm : Form
     void Add()
     {
         var c = new Connection();
-        if (EditDialog.Show(this, c, "Add connection")) { items.Add(c); Save(); }
+        if (EditDialog.Show(this, c, "Add connection", Categories)) { items.Add(c); Save(); }
     }
 
     void Edit()
     {
         if (Selected is not { } c) return;
         var oldHost = c.Host;
-        if (!EditDialog.Show(this, c, "Edit connection")) return;
+        if (!EditDialog.Show(this, c, "Edit connection", Categories)) return;
         if (c.Host != oldHost) CredMan.Delete(CredMan.Target(oldHost)); // don't leave the old host's password behind
         Save();
     }
@@ -219,6 +289,36 @@ class MainForm : Form
         items.Remove(c);
         CredMan.Delete(CredMan.Target(c.Host));
         Save();
+    }
+
+    async void CheckForUpdates()
+    {
+        var title = Text;
+        void Busy(string? what)
+        {
+            Text = what ?? title;
+            foreach (Control c in Controls) c.Enabled = what is null; // the window can still be closed to cancel
+        }
+        try
+        {
+            Busy("Checking for updates...");
+            var latest = await Updater.GetLatest();
+            if (latest.Version <= Updater.Current)
+            {
+                MessageBox.Show(this, $"You're up to date (version {Updater.Current.ToString(3)}).", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (MessageBox.Show(this, $"Version {latest.Version} is available. You have {Updater.Current.ToString(3)}.\n\nDownload it and restart the app now?",
+                title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            Busy("Downloading update...");
+            await Updater.InstallAndRestart(latest);
+        }
+        catch (Exception ex)
+        {
+            var why = ex is OperationCanceledException ? "GitHub took too long to respond." : ex.Message;
+            MessageBox.Show(this, $"Couldn't update:\n{why}", title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally { Busy(null); list.Focus(); }
     }
 
     void Connect()
@@ -253,7 +353,7 @@ class MainForm : Form
 
 static class EditDialog
 {
-    public static bool Show(IWin32Window owner, Connection c, string title)
+    public static bool Show(IWin32Window owner, Connection c, string title, string[] categories)
     {
         using var f = new Form
         {
@@ -278,6 +378,11 @@ static class EditDialog
         var host = Field("&Host (name or name:port):", c.Host);
         var user = Field("&User (DOMAIN\\user or user@domain):", c.Username);
         var pass = Field("&Password:", current, secret: true);
+        var category = new ComboBox { Width = 280 }; // pick an existing category or type a new one
+        category.Items.AddRange(categories);
+        category.Text = c.Category;
+        grid.Controls.Add(new Label { Text = "&Category (optional):", AutoSize = true, Anchor = AnchorStyles.Left });
+        grid.Controls.Add(category);
 
         var ok = new Button { Text = "OK", DialogResult = DialogResult.OK };
         var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
@@ -303,6 +408,7 @@ static class EditDialog
         c.Host = host.Text.Trim();
         c.Username = user.Text.Trim();
         c.Password = Secret.Protect(pass.Text); // not trimmed: spaces can be part of a password
+        c.Category = category.Text.Trim();
         return true;
     }
 }
@@ -317,12 +423,16 @@ static class SelfTest
         try
         {
             var pw = "p@ss \"word\" ünï";
-            Store.Save(path, [new Connection { Name = "a", Host = "h:3390", Username = @"D\u", Password = Secret.Protect(pw) }]);
+            Store.Save(path, [new Connection { Name = "a", Host = "h:3390", Username = @"D\u", Password = Secret.Protect(pw), Category = "Work" }]);
             var back = Store.Load(path);
-            Check(back.Count == 1 && back[0].Name == "a" && back[0].Host == "h:3390" && back[0].Username == @"D\u", "json round-trip");
+            Check(back.Count == 1 && back[0].Name == "a" && back[0].Host == "h:3390" && back[0].Username == @"D\u" && back[0].Category == "Work", "json round-trip");
             Check(Secret.Unprotect(back[0].Password) == pw, "dpapi round-trip");
             Check(!File.ReadAllText(path).Contains("p@ss"), "no plaintext password in json");
             Check(Store.Load(path + ".missing").Count == 0, "missing file loads empty");
+            File.WriteAllText(path, "[{\"Name\": \"old\", \"Host\": \"h\"}]");
+            Check(Store.Load(path) is [{ Name: "old", Category: "" }], "file from before categories still loads");
+            var groups = MainForm.ByCategory([new() { Name = "a" }, new() { Name = "b", Category = "Work" }, new() { Name = "c", Category = "Home" }, new() { Name = "d", Category = "work" }]);
+            Check(string.Join("|", groups.Select(g => g.Key + ":" + string.Concat(g.Select(c => c.Name)))) == "Home:c|Work:bd|:a", "grouped by category");
             File.WriteAllText(path, "[{\"name\": null}]");
             try { Store.Load(path); Check(false, "null field rejected"); } catch (JsonException) { }
             try { CredMan.Write($"TERMSRV/rdpmanager-selftest-{Guid.NewGuid()}.invalid", @".\u", pw); Check(false, @".\user refused"); }
@@ -337,10 +447,18 @@ static class SelfTest
             Check(File.Exists(Path.Combine(Environment.SystemDirectory, "mstsc.exe")), "mstsc in System32");
             Check(CredMan.Target("h:3390") == "TERMSRV/h" && CredMan.Target("h") == "TERMSRV/h", "port dropped from target");
             Check(CredMan.Target("fe80::1") == "TERMSRV/fe80::1", "bare ipv6 untouched");
+            var rel = Updater.Parse("""{"tag_name":"v1.10.0","assets":[{"name":"RdpManager-1.10.0-win-x64.exe","digest":"sha256:ab","browser_download_url":"https://x/y"}]}""");
+            Check(rel is { Url: "https://x/y", Sha256: "ab" } && rel.Version > new Version(1, 9, 0, 0) && rel.Version <= new Version(1, 10, 0, 0), "release parsed and compared");
+            File.WriteAllText(path, "old exe");
+            byte[] update = [1, 2, 3];
+            try { Updater.Swap(path, update, new string('0', 64)); Check(false, "bad checksum refused"); } catch (InvalidDataException) { }
+            Check(File.ReadAllText(path) == "old exe" && !File.Exists(path + ".new"), "bad checksum changes nothing");
+            Updater.Swap(path, update, Convert.ToHexString(SHA256.HashData(update)));
+            Check(File.ReadAllBytes(path).SequenceEqual(update) && File.ReadAllText(path + ".old") == "old exe", "update swapped in");
             Console.Error.WriteLine("selftest OK");
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
-        finally { File.Delete(path); }
+        finally { File.Delete(path); File.Delete(path + ".old"); }
     }
 }

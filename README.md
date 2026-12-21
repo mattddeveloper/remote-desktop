@@ -6,6 +6,8 @@ A small Windows app that saves your RDP connections and logins, then opens them 
 
 Get `RdpManager-<version>-win-x64.exe` from [Releases](../../releases). It's a single file with nothing to install, and it doesn't need .NET. It runs on 64-bit Windows 10 and 11.
 
+Keep it in a folder you can write to, such as `%LOCALAPPDATA%\Programs\RdpManager`, and rename it to `RdpManager.exe`. Updates keep the filename, so shortcuts carry on working.
+
 The exe isn't code-signed, so Windows SmartScreen may warn the first time you run it. Choose **More info → Run anyway**.
 
 ## Using it
@@ -13,6 +15,8 @@ The exe isn't code-signed, so Windows SmartScreen may warn the first time you ru
 - **Add...** saves a connection with a name, a host (`server` or `server:port`), a username and a password.
 - **Connect**, a double-click or Enter opens Remote Desktop and signs you in.
 - **Edit...** changes a connection, and **Delete** (or the Delete key) removes it.
+- **Category** is optional. Pick one or type a new one, such as Home or Work, and the list groups connections under those headings.
+- **Check for updates...** looks for a newer [release](../../releases). If there is one, it asks first, then downloads it, replaces the exe and restarts the app. Your connections are kept.
 
 Usernames can be `DOMAIN\user`, `user@domain` or a plain `user`. For a local account on the remote PC, enter `SERVERNAME\user`. Windows won't save the `.\user` form for Remote Desktop.
 
@@ -26,6 +30,7 @@ Usernames can be `DOMAIN\user`, `user@domain` or a plain `user`. For a local acc
 
 - Anything running under your Windows account can decrypt the saved passwords. That's true of any tool that saves RDP passwords. Lock your PC when you step away (Win+L), and use BitLocker so a stolen disk doesn't expose them.
 - Passwords are never passed on a command line.
+- The app only contacts GitHub when you choose **Check for updates...**. It checks the download against the SHA-256 checksum GitHub publishes. That catches a damaged download, but not a malicious release from a compromised GitHub account.
 - Remote Desktop's certificate warnings still apply. If a server you've used before starts showing a new warning, treat it as a red flag.
 - Some setups ask for a password anyway. Causes include a policy that blocks saved credentials, Credential Guard, or a server set to always prompt.
 
