@@ -24,7 +24,7 @@ Usernames can be `DOMAIN\user`, `user@domain` or a plain `user`. For a local acc
 
 - **Connections** are in `%APPDATA%\RdpManager\connections.json`. The app reads the file on start and rewrites it after every change. If the file ever can't be read, the app keeps a copy beside it before starting with an empty list.
 - **Passwords in that file are encrypted** with Windows DPAPI. Only your Windows account on this PC can decrypt them. If you copy the file to another PC or account, the connections come across but you'll need to re-enter the passwords. You can't type a password into the file by hand.
-- **When you connect**, the login is saved in Windows Credential Manager as `TERMSRV/<host>`, without the port, because that's the name Remote Desktop looks up. It's saved as a Windows credential, so other programs can't read the password back. Deleting a connection, or changing its host, removes it.
+- **When you connect**, the login is saved in Windows Credential Manager as `TERMSRV/<host>`, without the port, because that's the name Remote Desktop looks up. For servers that use Network Level Authentication (NLA), such as Windows servers, it's saved as a Windows credential, so other programs can't read the password back. Servers without NLA, such as xrdp on a Raspberry Pi or Linux, need Remote Desktop itself to read the password. For those it's saved as a generic credential, which programs running as you can read. The app checks which kind a server needs each time you connect. Deleting a connection, or changing its host, removes the saved login.
 
 ## Security notes
 

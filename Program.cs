@@ -1,5 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -62,8 +64,9 @@ static class Store
 
 // Writes the credential straight to Windows Credential Manager, where mstsc looks for it.
 // Used instead of `cmdkey /pass:` so the password never appears on a process command line.
-// Saved as a domain-password credential: only Windows' authentication packages can read the password back,
-// unlike a generic credential, which any program running as the user can read in plain text.
+// For NLA servers it's a domain-password credential: only Windows' authentication packages can read the password back,
+// unlike a generic credential, which any program running as the user can read in plain text. Servers without NLA
+// (e.g. xrdp on a Raspberry Pi) need mstsc itself to read the password, so they get a generic one.
 static class CredMan
 {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -99,24 +102,47 @@ static class CredMan
     public const int ERROR_BAD_USERNAME = 2202; // domain-password credentials refuse ".\user"
 
     // mstsc looks the login up without the port (tested: TERMSRV/host:port alone still prompts).
-    public static string Target(string host)
+    public static string Target(string host) => "TERMSRV/" + Split(host).Name;
+
+    static (string Name, string? Port) Split(string host)
     {
         int i = host.LastIndexOf(':');
-        return "TERMSRV/" + (i > 0 && host.IndexOf(':') == i ? host[..i] : host); // one colon = host:port, not bare IPv6
+        return i > 0 && host.IndexOf(':') == i ? (host[..i], host[(i + 1)..]) : (host, null); // one colon = host:port, not bare IPv6
     }
 
-    public static void Write(string target, string user, string password)
+    // Asks the server which security it supports, the same first message mstsc sends.
+    public static bool SupportsNla(string host)
+    {
+        try
+        {
+            var (name, port) = Split(host);
+            using var tcp = new TcpClient();
+            if (!tcp.ConnectAsync(name, port is null ? 3389 : int.Parse(port)).Wait(3000)) return true;
+            var s = tcp.GetStream();
+            s.ReadTimeout = 3000;
+            s.Write([3, 0, 0, 19, 14, 0xE0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0]); // X.224 connection request offering TLS or NLA
+            var reply = new byte[19];
+            s.ReadExactly(reply);
+            return IsNlaReply(reply);
+        }
+        catch (Exception) { return true; } // no usable answer: keep the protected kind, and mstsc reports the real problem
+    }
+
+    // RDP_NEG_RSP that picked HYBRID (2) or HYBRID_EX (8), i.e. NLA.
+    public static bool IsNlaReply(byte[] r) => r[11] == 2 && (BitConverter.ToInt32(r, 15) & (2 | 8)) != 0;
+
+    public static void Write(string target, string user, string password, bool nla)
     {
         var blob = Marshal.StringToCoTaskMemUni(password);
         try
         {
             var c = new CREDENTIAL
             {
-                Type = CRED_TYPE_DOMAIN_PASSWORD, TargetName = target, UserName = user,
+                Type = nla ? CRED_TYPE_DOMAIN_PASSWORD : CRED_TYPE_GENERIC, TargetName = target, UserName = user,
                 CredentialBlob = blob, CredentialBlobSize = password.Length * 2, Persist = CRED_PERSIST_LOCAL_MACHINE,
             };
             if (!CredWrite(ref c, 0)) throw new Win32Exception();
-            CredDelete(target, CRED_TYPE_GENERIC, 0); // remove the readable copy the first version of this app saved
+            CredDelete(target, nla ? CRED_TYPE_GENERIC : CRED_TYPE_DOMAIN_PASSWORD, 0); // one kind per server, so mstsc can't pick a stale one
         }
         finally { Marshal.ZeroFreeCoTaskMemUnicode(blob); }
     }
@@ -125,10 +151,10 @@ static class CredMan
     public static bool Delete(string target) =>
         CredDelete(target, CRED_TYPE_DOMAIN_PASSWORD, 0) | CredDelete(target, CRED_TYPE_GENERIC, 0);
 
-    // Self-test only: how many password bytes an ordinary program gets back (0 means it can't read the password).
-    public static int ReadableBlobSize(string target)
+    // Self-test only: how many password bytes an ordinary program gets back (0: can't read it, null: no such credential).
+    public static int? ReadableBlobSize(string target, bool nla)
     {
-        if (!CredRead(target, CRED_TYPE_DOMAIN_PASSWORD, 0, out var p)) throw new Win32Exception();
+        if (!CredRead(target, nla ? CRED_TYPE_DOMAIN_PASSWORD : CRED_TYPE_GENERIC, 0, out var p)) return null;
         try { return Marshal.PtrToStructure<CREDENTIAL>(p).CredentialBlobSize; }
         finally { CredFree(p); }
     }
@@ -321,7 +347,7 @@ class MainForm : Form
         finally { Busy(null); list.Focus(); }
     }
 
-    void Connect()
+    async void Connect()
     {
         if (Selected is not { } c) return;
         try
@@ -335,7 +361,10 @@ class MainForm : Form
                 return;
             }
             if (c.Username.Length > 0 && pw.Length > 0)
-                CredMan.Write(CredMan.Target(c.Host), c.Username, pw);
+            {
+                var nla = await Task.Run(() => CredMan.SupportsNla(c.Host)); // off the UI thread: up to a few seconds if the server is down
+                CredMan.Write(CredMan.Target(c.Host), c.Username, pw, nla);
+            }
 
             // Full path: by bare name, Windows would search the app's folder and the working folder before System32.
             var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "mstsc.exe"));
@@ -435,15 +464,34 @@ static class SelfTest
             Check(string.Join("|", groups.Select(g => g.Key + ":" + string.Concat(g.Select(c => c.Name)))) == "Home:c|Work:bd|:a", "grouped by category");
             File.WriteAllText(path, "[{\"name\": null}]");
             try { Store.Load(path); Check(false, "null field rejected"); } catch (JsonException) { }
-            try { CredMan.Write($"TERMSRV/rdpmanager-selftest-{Guid.NewGuid()}.invalid", @".\u", pw); Check(false, @".\user refused"); }
+            try { CredMan.Write($"TERMSRV/rdpmanager-selftest-{Guid.NewGuid()}.invalid", @".\u", pw, nla: true); Check(false, @".\user refused"); }
             catch (Win32Exception ex) when (ex.NativeErrorCode == CredMan.ERROR_BAD_USERNAME) { }
             foreach (var user in new[] { "user", @"DOM\u", "u@dom.example" })
             {
                 var target = $"TERMSRV/rdpmanager-selftest-{Guid.NewGuid()}.invalid";
-                CredMan.Write(target, user, pw);
-                try { Check(CredMan.ReadableBlobSize(target) == 0, $"password not readable back ({user})"); }
+                try
+                {
+                    CredMan.Write(target, user, pw, nla: true);
+                    Check(CredMan.ReadableBlobSize(target, nla: true) == 0 && CredMan.ReadableBlobSize(target, nla: false) is null, $"NLA: password not readable back ({user})");
+                    CredMan.Write(target, user, pw, nla: false);
+                    Check(CredMan.ReadableBlobSize(target, nla: false) == pw.Length * 2 && CredMan.ReadableBlobSize(target, nla: true) is null, $"no NLA: readable kind replaces the other ({user})");
+                }
                 finally { Check(CredMan.Delete(target), $"credential delete ({user})"); }
             }
+            byte[] tlsOnly = [3, 0, 0, 19, 14, 0xD0, 0, 0, 0x12, 0x34, 0, 2, 1, 8, 0, 1, 0, 0, 0]; // the Raspberry Pi's (xrdp) real reply
+            byte[] nlaReply = [3, 0, 0, 19, 14, 0xD0, 0, 0, 0x12, 0x34, 0, 2, 1, 8, 0, 2, 0, 0, 0];
+            byte[] refused = [3, 0, 0, 19, 14, 0xD0, 0, 0, 0x12, 0x34, 0, 3, 0, 8, 0, 2, 0, 0, 0];
+            Check(!CredMan.IsNlaReply(tlsOnly) && CredMan.IsNlaReply(nlaReply) && !CredMan.IsNlaReply(refused), "NLA reply parsed");
+            var fake = new TcpListener(IPAddress.Loopback, 0);
+            fake.Start();
+            try
+            {
+                var serve = Task.Run(() => { using var cl = fake.AcceptTcpClient(); var st = cl.GetStream(); st.ReadExactly(new byte[19]); st.Write(tlsOnly); });
+                Check(!CredMan.SupportsNla($"127.0.0.1:{((IPEndPoint)fake.LocalEndpoint).Port}"), "server without NLA detected");
+                serve.Wait(3000);
+            }
+            finally { fake.Stop(); }
+            Check(CredMan.SupportsNla("127.0.0.1:1"), "unreachable server keeps the protected kind");
             Check(File.Exists(Path.Combine(Environment.SystemDirectory, "mstsc.exe")), "mstsc in System32");
             Check(CredMan.Target("h:3390") == "TERMSRV/h" && CredMan.Target("h") == "TERMSRV/h", "port dropped from target");
             Check(CredMan.Target("fe80::1") == "TERMSRV/fe80::1", "bare ipv6 untouched");
