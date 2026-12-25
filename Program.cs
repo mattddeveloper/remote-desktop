@@ -15,6 +15,7 @@ static class Program
         if (args.Contains("--selftest")) return SelfTest.Run();
         Updater.DeleteOldExe();
         ApplicationConfiguration.Initialize();
+        Application.SetColorMode(SystemColorMode.System); // follow Windows' light/dark setting
         Application.Run(new MainForm(Store.DefaultPath));
         return 0;
     }
@@ -53,13 +54,33 @@ static class Store
     public static List<Connection> Load(string path) =>
         File.Exists(path) ? JsonSerializer.Deserialize<List<Connection>>(File.ReadAllText(path), Opts) ?? [] : [];
 
-    public static void Save(string path, List<Connection> list)
+    public static void Save<T>(string path, T value)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var tmp = path + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(list, Opts));
+        File.WriteAllText(tmp, JsonSerializer.Serialize(value, Opts));
         File.Move(tmp, path, overwrite: true); // write-then-swap so a crash mid-save can't truncate the file
     }
+
+    // Only the window layout: an unreadable file just means the default sizes.
+    public static WindowLayout LoadLayout(string path)
+    {
+        try { return File.Exists(path) ? JsonSerializer.Deserialize<WindowLayout>(File.ReadAllText(path), Opts) ?? new() : new(); }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException) { return new(); }
+    }
+}
+
+// Window size and position, column widths and folded categories, kept between runs in layout.json.
+public class WindowLayout
+{
+    public int[]? Bounds { get; set; } // x, y, width, height of the restored (not maximized) window
+    public bool Maximized { get; set; }
+    public int[]? Columns { get; set; }
+    public string[] Collapsed { get; set; } = [];
+
+    // The middle of the title bar must be on a screen, so a window saved on a monitor that's gone isn't lost.
+    public static bool OnScreen(Rectangle r, IEnumerable<Rectangle> screens) =>
+        r.Width >= 200 && r.Height >= 150 && screens.Any(s => s.Contains(r.X + r.Width / 2, r.Y + 10));
 }
 
 // Writes the credential straight to Windows Credential Manager, where mstsc looks for it.
@@ -216,22 +237,62 @@ static class Updater
 
 class MainForm : Form
 {
-    readonly string path;
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    static extern int SetWindowTheme(IntPtr hwnd, string? appName, string? idList);
+
+    readonly string path, layoutPath;
     readonly List<Connection> items;
+    readonly WindowLayout layout;
+    readonly HashSet<string> collapsed;
     readonly ListView list = new() { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, MultiSelect = false, HideSelection = false };
 
     public MainForm(string path)
     {
         this.path = path;
         Text = "Remote Desktop Connections";
+        if (typeof(MainForm).Assembly.GetManifestResourceStream("app.ico") is { } ico) Icon = new Icon(ico);
         Size = new Size(640, 400);
         StartPosition = FormStartPosition.CenterScreen;
 
         list.Columns.Add("Name", 200);
         list.Columns.Add("Host", 200);
         list.Columns.Add("User", 180);
+        // Windows Forms' dark mode leaves category headings dark blue on dark grey; Explorer's dark list theme makes them readable.
+        // Applied once shown: Windows Forms sets its own theme while the window is being created, which would undo it.
+        Shown += (_, _) => { if (Application.IsDarkModeEnabled) SetWindowTheme(list.Handle, "DarkMode_ItemsView", null); };
         list.ItemActivate += (_, _) => Connect(); // double-click or Enter
         list.KeyDown += (_, e) => { if (e.KeyCode == Keys.Delete) Delete(); };
+
+        var menu = new ContextMenuStrip();
+        ToolStripItem[] forItem =
+        [
+            new ToolStripMenuItem("&Connect", null, (_, _) => Connect()) { Font = new Font(menu.Font, FontStyle.Bold) }, // bold = double-click action
+            new ToolStripMenuItem("&Edit...", null, (_, _) => Edit()),
+            new ToolStripMenuItem("&Delete", null, (_, _) => Delete()),
+            new ToolStripSeparator(),
+        ];
+        menu.Items.AddRange(forItem);
+        menu.Items.Add("&Add...", null, (_, _) => Add());
+        menu.Opening += (_, _) => { foreach (var i in forItem) i.Visible = Selected is not null; };
+        list.ContextMenuStrip = menu;
+        list.MouseDown += (_, e) => { if (e.Button == MouseButtons.Right && list.HitTest(e.Location).Item is null) list.SelectedItems.Clear(); };
+
+        layoutPath = Path.Combine(Path.GetDirectoryName(path)!, "layout.json");
+        layout = Store.LoadLayout(layoutPath);
+        collapsed = new(layout.Collapsed, StringComparer.CurrentCultureIgnoreCase);
+        if (layout.Bounds is [var x, var y, var w, var h] && WindowLayout.OnScreen(new(x, y, w, h), Screen.AllScreens.Select(s => s.WorkingArea)))
+        {
+            StartPosition = FormStartPosition.Manual;
+            Bounds = new(x, y, w, h);
+        }
+        if (layout.Maximized) WindowState = FormWindowState.Maximized;
+        if (layout.Columns is { Length: 3 } widths) for (int i = 0; i < 3; i++) list.Columns[i].Width = Math.Clamp(widths[i], 30, 2000);
+        list.GroupCollapsedStateChanged += (_, e) =>
+        {
+            var g = list.Groups[e.GroupIndex];
+            if (g.CollapsedState == ListViewGroupCollapsedState.Collapsed) collapsed.Add(g.Header); else collapsed.Remove(g.Header);
+        };
+        FormClosing += (_, _) => SaveLayout();
 
         var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(6) };
         foreach (var (label, action) in new (string, Action)[] { ("&Connect", Connect), ("&Add...", Add), ("&Edit...", Edit), ("&Delete", Delete), ("Check for &updates...", CheckForUpdates) })
@@ -279,11 +340,26 @@ class MainForm : Form
         list.ShowGroups = Categories.Length > 0; // plain list until a category is used
         foreach (var g in ByCategory(items))
         {
-            var group = new ListViewGroup(g.Key.Length > 0 ? g.Key : "Uncategorized");
+            var header = g.Key.Length > 0 ? g.Key : "Uncategorized";
+            var group = new ListViewGroup(header)
+            {
+                CollapsedState = collapsed.Contains(header) ? ListViewGroupCollapsedState.Collapsed : ListViewGroupCollapsedState.Expanded,
+            };
             list.Groups.Add(group);
             foreach (var c in g) list.Items.Add(new ListViewItem([c.Name, c.Host, c.Username], group) { Tag = c });
         }
         list.EndUpdate();
+    }
+
+    void SaveLayout()
+    {
+        var b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+        layout.Bounds = [b.X, b.Y, b.Width, b.Height];
+        layout.Maximized = WindowState == FormWindowState.Maximized;
+        layout.Columns = [.. list.Columns.Cast<ColumnHeader>().Select(c => c.Width)];
+        layout.Collapsed = [.. collapsed];
+        try { Store.Save(layoutPath, layout); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // only the window layout: never block closing
     }
 
     void Save()
@@ -452,7 +528,7 @@ static class SelfTest
         try
         {
             var pw = "p@ss \"word\" ünï";
-            Store.Save(path, [new Connection { Name = "a", Host = "h:3390", Username = @"D\u", Password = Secret.Protect(pw), Category = "Work" }]);
+            Store.Save(path, new List<Connection> { new Connection { Name = "a", Host = "h:3390", Username = @"D\u", Password = Secret.Protect(pw), Category = "Work" } });
             var back = Store.Load(path);
             Check(back.Count == 1 && back[0].Name == "a" && back[0].Host == "h:3390" && back[0].Username == @"D\u" && back[0].Category == "Work", "json round-trip");
             Check(Secret.Unprotect(back[0].Password) == pw, "dpapi round-trip");
@@ -462,6 +538,15 @@ static class SelfTest
             Check(Store.Load(path) is [{ Name: "old", Category: "" }], "file from before categories still loads");
             var groups = MainForm.ByCategory([new() { Name = "a" }, new() { Name = "b", Category = "Work" }, new() { Name = "c", Category = "Home" }, new() { Name = "d", Category = "work" }]);
             Check(string.Join("|", groups.Select(g => g.Key + ":" + string.Concat(g.Select(c => c.Name)))) == "Home:c|Work:bd|:a", "grouped by category");
+            var layoutFile = path + ".layout";
+            Store.Save(layoutFile, new WindowLayout { Bounds = [10, 20, 700, 500], Maximized = true, Columns = [1, 2, 3], Collapsed = ["Work"] });
+            Check(Store.LoadLayout(layoutFile) is { Bounds: [10, 20, 700, 500], Maximized: true, Columns: [1, 2, 3], Collapsed: ["Work"] }, "layout round-trip");
+            File.WriteAllText(layoutFile, "{oops");
+            Check(Store.LoadLayout(layoutFile) is { Bounds: null, Collapsed: [] }, "unreadable layout falls back to defaults");
+            File.Delete(layoutFile);
+            Rectangle[] screens = [new(0, 0, 2560, 1400), new(0, -1080, 2560, 1040)];
+            Check(WindowLayout.OnScreen(new(100, 100, 640, 400), screens) && WindowLayout.OnScreen(new(100, -900, 640, 400), screens), "window on a screen restored");
+            Check(!WindowLayout.OnScreen(new(-1500, 100, 640, 400), screens) && !WindowLayout.OnScreen(new(100, 100, 50, 400), screens), "window on a missing monitor, or too small, ignored");
             File.WriteAllText(path, "[{\"name\": null}]");
             try { Store.Load(path); Check(false, "null field rejected"); } catch (JsonException) { }
             try { CredMan.Write($"TERMSRV/rdpmanager-selftest-{Guid.NewGuid()}.invalid", @".\u", pw, nla: true); Check(false, @".\user refused"); }

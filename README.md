@@ -15,14 +15,16 @@ The exe isn't code-signed, so Windows SmartScreen may warn the first time you ru
 - **Add...** saves a connection with a name, a host (`server` or `server:port`), a username and a password.
 - **Connect**, a double-click or Enter opens Remote Desktop and signs you in.
 - **Edit...** changes a connection, and **Delete** (or the Delete key) removes it.
-- **Category** is optional. Pick one or type a new one, such as Home or Work, and the list groups connections under those headings.
+- **Right-click** a connection for Connect, Edit and Delete, or empty space for Add.
+- **Category** is optional. Pick one or type a new one, such as Home or Work, and the list groups connections under those headings. Click a heading's arrow to fold it away.
+- The window's size, position, column widths and folded categories are remembered, and it follows Windows' light or dark mode.
 - **Check for updates...** looks for a newer [release](../../releases). If there is one, it asks first, then downloads it, replaces the exe and restarts the app. Your connections are kept.
 
 Usernames can be `DOMAIN\user`, `user@domain` or a plain `user`. For a local account on the remote PC, enter `SERVERNAME\user`. Windows won't save the `.\user` form for Remote Desktop.
 
 ## Where your data is stored
 
-- **Connections** are in `%APPDATA%\RdpManager\connections.json`. The app reads the file on start and rewrites it after every change. If the file ever can't be read, the app keeps a copy beside it before starting with an empty list.
+- **Connections** are in `%APPDATA%\RdpManager\connections.json`. The app reads the file on start and rewrites it after every change. If the file ever can't be read, the app keeps a copy beside it before starting with an empty list. The window layout is kept separately in `layout.json`.
 - **Passwords in that file are encrypted** with Windows DPAPI. Only your Windows account on this PC can decrypt them. If you copy the file to another PC or account, the connections come across but you'll need to re-enter the passwords. You can't type a password into the file by hand.
 - **When you connect**, the login is saved in Windows Credential Manager as `TERMSRV/<host>`, without the port, because that's the name Remote Desktop looks up. For servers that use Network Level Authentication (NLA), such as Windows servers, it's saved as a Windows credential, so other programs can't read the password back. Servers without NLA, such as xrdp on a Raspberry Pi or Linux, need Remote Desktop itself to read the password. For those it's saved as a generic credential, which programs running as you can read. The app checks which kind a server needs each time you connect. Deleting a connection, or changing its host, removes the saved login.
 
