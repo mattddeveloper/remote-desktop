@@ -245,6 +245,7 @@ class MainForm : Form
     readonly WindowLayout layout;
     readonly HashSet<string> collapsed;
     readonly ListView list = new() { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, MultiSelect = false, HideSelection = false };
+    readonly Button updateButton = new() { Text = "Check for &updates...", AutoSize = true };
 
     public MainForm(string path)
     {
@@ -294,15 +295,24 @@ class MainForm : Form
         };
         FormClosing += (_, _) => SaveLayout();
 
-        var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(6) };
-        foreach (var (label, action) in new (string, Action)[] { ("&Connect", Connect), ("&Add...", Add), ("&Edit...", Edit), ("&Delete", Delete), ("Check for &updates...", CheckForUpdates) })
+        var bar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true };
+        foreach (var (label, action) in new (string, Action)[] { ("&Connect", Connect), ("&Add...", Add), ("&Edit...", Edit), ("&Delete", Delete) })
         {
             var b = new Button { Text = label, AutoSize = true };
             b.Click += (_, _) => action();
             bar.Controls.Add(b);
         }
+        updateButton.Click += (_, _) => CheckForUpdates();
+        bar.Controls.Add(updateButton);
+        // Buttons on the left, version number on the right.
+        var bottom = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 2, Padding = new Padding(6) };
+        bottom.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        bottom.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bottom.Controls.Add(bar, 0, 0);
+        bottom.Controls.Add(new Label { Text = "Version " + Updater.Current.ToString(3), AutoSize = true, Anchor = AnchorStyles.Right, ForeColor = SystemColors.GrayText }, 1, 0);
+        Shown += (_, _) => CheckQuietly();
         Controls.Add(list); // Fill control first so it docks after the button bar
-        Controls.Add(bar);
+        Controls.Add(bottom);
 
         items = LoadOrBackup(path);
         Reload();
@@ -391,6 +401,18 @@ class MainForm : Form
         items.Remove(c);
         CredMan.Delete(CredMan.Target(c.Host));
         Save();
+    }
+
+    // At start: if a newer release is out, the update button says so. No pop-ups, and nothing shown when offline.
+    async void CheckQuietly()
+    {
+        try
+        {
+            var latest = await Updater.GetLatest();
+            if (latest.Version <= Updater.Current) return;
+            updateButton.Text = $"&Update to {latest.Version}...";
+        }
+        catch { } // the button still reports errors when asked
     }
 
     async void CheckForUpdates()

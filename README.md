@@ -19,6 +19,7 @@ The exe isn't code-signed, so Windows SmartScreen may warn the first time you ru
 - **Category** is optional. Pick one or type a new one, such as Home or Work, and the list groups connections under those headings. Click a heading's arrow to fold it away.
 - The window's size, position, column widths and folded categories are remembered, and it follows Windows' light or dark mode.
 - **Check for updates...** looks for a newer [release](../../releases). If there is one, it asks first, then downloads it, replaces the exe and restarts the app. Your connections are kept.
+- The version number is in the bottom-right corner. When the app starts, it checks for a newer release in the background. If there is one, the **Check for updates...** button changes to **Update to** and the new version number.
 
 Usernames can be `DOMAIN\user`, `user@domain` or a plain `user`. For a local account on the remote PC, enter `SERVERNAME\user`. Windows won't save the `.\user` form for Remote Desktop.
 
@@ -32,7 +33,7 @@ Usernames can be `DOMAIN\user`, `user@domain` or a plain `user`. For a local acc
 
 - Anything running under your Windows account can decrypt the saved passwords. That's true of any tool that saves RDP passwords. Lock your PC when you step away (Win+L), and use BitLocker so a stolen disk doesn't expose them.
 - Passwords are never passed on a command line.
-- The app only contacts GitHub when you choose **Check for updates...**. It checks the download against the SHA-256 checksum GitHub publishes. That catches a damaged download, but not a malicious release from a compromised GitHub account.
+- The app contacts GitHub when it starts, to see whether there is a newer release, and when you choose **Check for updates...**. Updates are only installed when you agree. It checks the download against the SHA-256 checksum GitHub publishes. That catches a damaged download, but not a malicious release from a compromised GitHub account.
 - Remote Desktop's certificate warnings still apply. If a server you've used before starts showing a new warning, treat it as a red flag.
 - Some setups ask for a password anyway. Causes include a policy that blocks saved credentials, Credential Guard, or a server set to always prompt.
 
