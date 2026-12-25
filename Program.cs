@@ -15,10 +15,14 @@ static class Program
         if (args.Contains("--selftest")) return SelfTest.Run();
         Updater.DeleteOldExe();
         ApplicationConfiguration.Initialize();
-        Application.SetColorMode(SystemColorMode.System); // follow Windows' light/dark setting
+        Application.SetColorMode(WindowsAppsDark() ? SystemColorMode.Dark : SystemColorMode.Classic);
         Application.Run(new MainForm(Store.DefaultPath));
         return 0;
     }
+
+    // Windows' "default app mode" setting. Read directly because .NET only follows it on Windows 11.
+    public static bool WindowsAppsDark() => !SystemInformation.HighContrast &&
+        Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1) is 0;
 }
 
 public class Connection
