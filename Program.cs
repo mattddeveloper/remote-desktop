@@ -32,6 +32,8 @@ public class Connection
     public string Username { get; set; } = "";
     public string Password { get; set; } = ""; // DPAPI-encrypted (current Windows user), base64
     public string Category { get; set; } = ""; // optional heading in the list, e.g. Home or Work
+
+    public override string ToString() => $"{Name}, {Host}, {Username}"; // what the list tells screen readers, and finds as you type
 }
 
 static class Secret
@@ -74,12 +76,11 @@ static class Store
     }
 }
 
-// Window size and position, column widths and folded categories, kept between runs in layout.json.
+// Window size and position and folded categories, kept between runs in layout.json.
 public class WindowLayout
 {
     public int[]? Bounds { get; set; } // x, y, width, height of the restored (not maximized) window
     public bool Maximized { get; set; }
-    public int[]? Columns { get; set; }
     public string[] Collapsed { get; set; } = [];
 
     // The middle of the title bar must be on a screen, so a window saved on a monitor that's gone isn't lost.
@@ -241,46 +242,63 @@ static class Updater
 
 class MainForm : Form
 {
-    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
-    static extern int SetWindowTheme(IntPtr hwnd, string? appName, string? idList);
-
     readonly string path, layoutPath;
     readonly List<Connection> items;
     readonly WindowLayout layout;
     readonly HashSet<string> collapsed;
-    readonly ListView list = new() { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, MultiSelect = false, HideSelection = false };
-    readonly Button updateButton = new() { Text = "Check for &updates...", AutoSize = true };
+    readonly ConnectionList list = new() { Dock = DockStyle.Fill };
+    readonly Label empty = new() { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Font = Draw.Body, ForeColor = Theme.Current.Sub, Visible = false };
+    readonly TextFrame search = new("Search connections", Draw.Search) { Dock = DockStyle.Fill };
+    readonly RoundButton updateButton = new("Check for &updates...", Look.Link) { Dock = DockStyle.Left };
 
     public MainForm(string path)
     {
         this.path = path;
         Text = "Remote Desktop Connections";
         if (typeof(MainForm).Assembly.GetManifestResourceStream("app.ico") is { } ico) Icon = new Icon(ico);
-        Size = new Size(640, 400);
+        int S(int v) => v * DeviceDpi / 96;
+        Size = new Size(S(780), S(500));
+        MinimumSize = new Size(S(480), S(280));
         StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Theme.Current.Back;
 
-        list.Columns.Add("Name", 200);
-        list.Columns.Add("Host", 200);
-        list.Columns.Add("User", 180);
-        // Windows Forms' dark mode leaves category headings dark blue on dark grey; Explorer's dark list theme makes them readable.
-        // Applied once shown: Windows Forms sets its own theme while the window is being created, which would undo it.
-        Shown += (_, _) => { if (Application.IsDarkModeEnabled) SetWindowTheme(list.Handle, "DarkMode_ItemsView", null); };
-        list.ItemActivate += (_, _) => Connect(); // double-click or Enter
-        list.KeyDown += (_, e) => { if (e.KeyCode == Keys.Delete) Delete(); };
+        list.ConnectClicked += Connect;
+        list.FoldClicked += () => Fold(null);
+        list.KeyDown += (_, e) =>
+        {
+            e.Handled = true;
+            if (e.KeyCode == Keys.Enter) { if (Selected is null) Fold(null); else Connect(); }
+            else if (e.KeyCode == Keys.Left && list.SelectedItem is Heading) Fold(true);
+            else if (e.KeyCode == Keys.Right && list.SelectedItem is Heading) Fold(false);
+            else if (e.KeyCode == Keys.Delete) Delete();
+            else if (e.KeyCode == Keys.F2) Edit();
+            else e.Handled = false;
+        };
 
         var menu = new ContextMenuStrip();
         ToolStripItem[] forItem =
         [
-            new ToolStripMenuItem("&Connect", null, (_, _) => Connect()) { Font = new Font(menu.Font, FontStyle.Bold) }, // bold = double-click action
-            new ToolStripMenuItem("&Edit...", null, (_, _) => Edit()),
-            new ToolStripMenuItem("&Delete", null, (_, _) => Delete()),
+            new ToolStripMenuItem("&Connect", null, (_, _) => Connect()) { Font = new Font(menu.Font, FontStyle.Bold), ShortcutKeyDisplayString = "Enter" }, // bold = double-click action
+            new ToolStripMenuItem("&Edit...", null, (_, _) => Edit()) { ShortcutKeyDisplayString = "F2" },
+            new ToolStripMenuItem("&Delete", null, (_, _) => Delete()) { ShortcutKeyDisplayString = "Del" },
             new ToolStripSeparator(),
         ];
         menu.Items.AddRange(forItem);
         menu.Items.Add("&Add...", null, (_, _) => Add());
         menu.Opening += (_, _) => { foreach (var i in forItem) i.Visible = Selected is not null; };
-        list.ContextMenuStrip = menu;
-        list.MouseDown += (_, e) => { if (e.Button == MouseButtons.Right && list.HitTest(e.Location).Item is null) list.SelectedItems.Clear(); };
+        list.ContextMenuStrip = empty.ContextMenuStrip = menu;
+        list.MoreClicked += p => menu.Show(list, p);
+
+        search.Box.PlaceholderText = "Search connections";
+        search.Box.TextChanged += (_, _) => Reload();
+        search.Box.KeyDown += (_, e) =>
+        {
+            e.SuppressKeyPress = true;
+            if (e.KeyCode == Keys.Escape) search.Box.Clear();
+            else if (e.KeyCode == Keys.Enter) Connect();
+            else if (e.KeyCode == Keys.Down) list.Focus();
+            else e.SuppressKeyPress = false;
+        };
 
         layoutPath = Path.Combine(Path.GetDirectoryName(path)!, "layout.json");
         layout = Store.LoadLayout(layoutPath);
@@ -291,37 +309,40 @@ class MainForm : Form
             Bounds = new(x, y, w, h);
         }
         if (layout.Maximized) WindowState = FormWindowState.Maximized;
-        if (layout.Columns is { Length: 3 } widths) for (int i = 0; i < 3; i++) list.Columns[i].Width = Math.Clamp(widths[i], 30, 2000);
-        list.GroupCollapsedStateChanged += (_, e) =>
-        {
-            var g = list.Groups[e.GroupIndex];
-            if (g.CollapsedState == ListViewGroupCollapsedState.Collapsed) collapsed.Add(g.Header); else collapsed.Remove(g.Header);
-        };
         FormClosing += (_, _) => SaveLayout();
 
-        var bar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true };
-        foreach (var (label, action) in new (string, Action)[] { ("&Connect", Connect), ("&Add...", Add), ("&Edit...", Edit), ("&Delete", Delete) })
-        {
-            var b = new Button { Text = label, AutoSize = true };
-            b.Click += (_, _) => action();
-            bar.Controls.Add(b);
-        }
+        var add = new RoundButton("&Add", Look.Primary, Draw.Plus) { Dock = DockStyle.Right, Width = S(84) };
+        add.Click += (_, _) => Add();
+        var top = new Panel { Dock = DockStyle.Top, Height = S(58), Padding = new Padding(S(12), S(12), S(12), S(12)) };
+        top.Controls.Add(search); // Fill control first so it docks after the others
+        top.Controls.Add(new Panel { Dock = DockStyle.Right, Width = S(10) });
+        top.Controls.Add(add);
+
+        updateButton.Width = S(150);
         updateButton.Click += (_, _) => CheckForUpdates();
-        bar.Controls.Add(updateButton);
-        // Buttons on the left, version number on the right.
-        var bottom = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 2, Padding = new Padding(6) };
-        bottom.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        bottom.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        bottom.Controls.Add(bar, 0, 0);
-        bottom.Controls.Add(new Label { Text = "Version " + Updater.Current.ToString(3), AutoSize = true, Anchor = AnchorStyles.Right, ForeColor = SystemColors.GrayText }, 1, 0);
-        Shown += (_, _) => CheckQuietly();
-        Controls.Add(list); // Fill control first so it docks after the button bar
+        var bottom = new Panel { Dock = DockStyle.Bottom, Height = S(38), Padding = new Padding(S(10), S(6), S(16), S(6)) };
+        bottom.Controls.Add(new Label { Text = "Version " + Updater.Current.ToString(3), Dock = DockStyle.Right, AutoSize = false, Width = S(120), TextAlign = ContentAlignment.MiddleRight, Font = Draw.Small, ForeColor = Theme.Current.Sub });
+        bottom.Controls.Add(updateButton);
+
+        Controls.Add(list); // Fill controls first so they dock after the bars
+        Controls.Add(empty);
         Controls.Add(bottom);
+        Controls.Add(top);
+        (top.TabIndex, list.TabIndex, bottom.TabIndex) = (0, 1, 2);
+        ActiveControl = list;
+        Shown += (_, _) => CheckQuietly();
 
         items = LoadOrBackup(path);
         Reload();
     }
 
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData != (Keys.Control | Keys.F)) return base.ProcessCmdKey(ref msg, keyData);
+        search.Box.Focus();
+        search.Box.SelectAll();
+        return true;
+    }
     static List<Connection> LoadOrBackup(string path)
     {
         try { return Store.Load(path); }
@@ -336,7 +357,7 @@ class MainForm : Form
         }
     }
 
-    Connection? Selected => list.SelectedItems.Count > 0 ? (Connection)list.SelectedItems[0].Tag! : null;
+    Connection? Selected => list.SelectedItem as Connection;
 
     // Categories A-Z with uncategorized last; "work" and "Work" are the same category.
     public static IEnumerable<IGrouping<string, Connection>> ByCategory(IEnumerable<Connection> items) =>
@@ -345,32 +366,57 @@ class MainForm : Form
 
     string[] Categories => [.. ByCategory(items).Select(g => g.Key).Where(k => k.Length > 0)];
 
-    void Reload()
+    // Every word typed must appear somewhere in the connection.
+    public static bool Matches(Connection c, string search) =>
+        search.Split(' ', StringSplitOptions.RemoveEmptyEntries).All(word =>
+            new[] { c.Name, c.Host, c.Username, c.Category }.Any(s => s.Contains(word, StringComparison.CurrentCultureIgnoreCase)));
+
+    // The list's rows: headings with their connections under them. A search looks inside folded categories too.
+    public static List<object> Rows(List<Connection> items, ICollection<string> collapsed, string search)
     {
-        items.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase));
-        list.BeginUpdate();
-        list.Items.Clear();
-        list.Groups.Clear();
-        list.ShowGroups = Categories.Length > 0; // plain list until a category is used
-        foreach (var g in ByCategory(items))
+        var rows = new List<object>();
+        var headings = items.Any(c => c.Category.Length > 0); // plain list until a category is used
+        foreach (var g in ByCategory(items.Where(c => Matches(c, search))))
         {
-            var header = g.Key.Length > 0 ? g.Key : "Uncategorized";
-            var group = new ListViewGroup(header)
-            {
-                CollapsedState = collapsed.Contains(header) ? ListViewGroupCollapsedState.Collapsed : ListViewGroupCollapsedState.Expanded,
-            };
-            list.Groups.Add(group);
-            foreach (var c in g) list.Items.Add(new ListViewItem([c.Name, c.Host, c.Username], group) { Tag = c });
+            var name = g.Key.Length > 0 ? g.Key : "Uncategorized";
+            var folded = headings && string.IsNullOrWhiteSpace(search) && collapsed.Contains(name);
+            if (headings) rows.Add(new Heading(name, g.Count(), folded));
+            if (!folded) rows.AddRange(g);
         }
-        list.EndUpdate();
+        return rows;
     }
 
+    void Reload()
+    {
+        var (selected, top) = (list.SelectedItem, list.TopIndex);
+        items.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase));
+        var rows = Rows(items, collapsed, search.Box.Text);
+        list.BeginUpdate();
+        list.Items.Clear();
+        list.Items.AddRange([.. rows]);
+        // Keep the same row selected; in a search, fall back to the first match so Enter connects to it.
+        int index = rows.FindIndex(r => ReferenceEquals(r, selected) || (r is Heading a && selected is Heading b && a.Name == b.Name));
+        if (search.Box.Text.Length > 0 && (index < 0 || rows[index] is Heading)) index = rows.FindIndex(r => r is Connection);
+        list.SelectedIndex = index;
+        if (rows.Count > 0) list.TopIndex = Math.Clamp(top, 0, rows.Count - 1);
+        list.EndUpdate();
+        empty.Text = items.Count == 0 ? "No connections yet. Choose Add to save one." : "No connections match your search.";
+        empty.Visible = rows.Count == 0;
+        list.Visible = rows.Count > 0;
+    }
+
+    // Folds or unfolds the selected heading; null switches it.
+    void Fold(bool? fold)
+    {
+        if (list.SelectedItem is not Heading h || search.Box.Text.Length > 0 || fold == h.Folded) return;
+        if (h.Folded) collapsed.Remove(h.Name); else collapsed.Add(h.Name);
+        Reload();
+    }
     void SaveLayout()
     {
         var b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
         layout.Bounds = [b.X, b.Y, b.Width, b.Height];
         layout.Maximized = WindowState == FormWindowState.Maximized;
-        layout.Columns = [.. list.Columns.Cast<ColumnHeader>().Select(c => c.Width)];
         layout.Collapsed = [.. collapsed];
         try { Store.Save(layoutPath, layout); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // only the window layout: never block closing
@@ -564,9 +610,16 @@ static class SelfTest
             Check(Store.Load(path) is [{ Name: "old", Category: "" }], "file from before categories still loads");
             var groups = MainForm.ByCategory([new() { Name = "a" }, new() { Name = "b", Category = "Work" }, new() { Name = "c", Category = "Home" }, new() { Name = "d", Category = "work" }]);
             Check(string.Join("|", groups.Select(g => g.Key + ":" + string.Concat(g.Select(c => c.Name)))) == "Home:c|Work:bd|:a", "grouped by category");
+            string Show(string[] folded, string search, params Connection[] cs) => string.Join("|", MainForm.Rows([.. cs], folded, search).Select(r => r is Heading h ? $"[{h.Name} {h.Count}{(h.Folded ? " folded" : "")}]" : ((Connection)r).Name));
+            Connection web = new() { Name = "Web", Host = "10.0.0.5", Username = @"CORP\admin", Category = "Work" }, nas = new() { Name = "NAS", Host = "10.0.0.9" };
+            Check(Show([], "", web, nas) == "[Work 1]|Web|[Uncategorized 1]|NAS" && Show(["Work"], "", web, nas) == "[Work 1 folded]|[Uncategorized 1]|NAS", "rows with headings and folding");
+            Check(Show([], "", nas) == "NAS", "no headings until a category is used");
+            Check(Show(["Work"], "corp 0.5", web, nas) == "[Work 1]|Web" && Show([], "work", web, nas) == "[Work 1]|Web" && Show([], "nope", web, nas) == "", "search finds folded connections, by any field");
             var layoutFile = path + ".layout";
-            Store.Save(layoutFile, new WindowLayout { Bounds = [10, 20, 700, 500], Maximized = true, Columns = [1, 2, 3], Collapsed = ["Work"] });
-            Check(Store.LoadLayout(layoutFile) is { Bounds: [10, 20, 700, 500], Maximized: true, Columns: [1, 2, 3], Collapsed: ["Work"] }, "layout round-trip");
+            Store.Save(layoutFile, new WindowLayout { Bounds = [10, 20, 700, 500], Maximized = true, Collapsed = ["Work"] });
+            Check(Store.LoadLayout(layoutFile) is { Bounds: [10, 20, 700, 500], Maximized: true, Collapsed: ["Work"] }, "layout round-trip");
+            File.WriteAllText(layoutFile, "{\"Bounds\": [1, 2, 700, 500], \"Columns\": [1, 2, 3], \"Collapsed\": [\"Work\"]}");
+            Check(Store.LoadLayout(layoutFile) is { Bounds: [1, 2, 700, 500], Collapsed: ["Work"] }, "layout from 1.x still loads");
             File.WriteAllText(layoutFile, "{oops");
             Check(Store.LoadLayout(layoutFile) is { Bounds: null, Collapsed: [] }, "unreadable layout falls back to defaults");
             File.Delete(layoutFile);

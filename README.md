@@ -12,12 +12,13 @@ The exe isn't code-signed, so Windows SmartScreen may warn the first time you ru
 
 ## Using it
 
-- **Add...** saves a connection with a name, a host (`server` or `server:port`), a username and a password.
-- **Connect**, a double-click or Enter opens Remote Desktop and signs you in.
-- **Edit...** changes a connection, and **Delete** (or the Delete key) removes it.
+- **Add** saves a connection with a name, a host (`server` or `server:port`), a username and a password.
+- **Connect** on the selected row, a double-click or Enter opens Remote Desktop and signs you in.
+- **Search** (Ctrl+F) finds connections by name, host, username or category. Enter connects to the selected match, and Esc clears the search.
+- **Edit...** (F2) changes a connection, and **Delete** (the Delete key) removes it. Both are in the **...** menu on the selected row.
 - **Right-click** a connection for Connect, Edit and Delete, or empty space for Add.
-- **Category** is optional. Pick one or type a new one, such as Home or Work, and the list groups connections under those headings. Click a heading's arrow to fold it away.
-- The window's size, position, column widths and folded categories are remembered, and it follows Windows' light or dark mode.
+- **Category** is optional. Pick one or type a new one, such as Home or Work, and the list groups connections under those headings. Click a heading to fold it away, or select it and press Left, Right or Enter.
+- The window's size, position and folded categories are remembered, and it follows Windows' light or dark mode.
 - **Check for updates...** looks for a newer [release](../../releases). If there is one, it asks first, then downloads it, replaces the exe and restarts the app. Your connections are kept.
 - The version number is in the bottom-right corner. When the app starts, it checks for a newer release in the background. If there is one, the **Check for updates...** button changes to **Update to** and the new version number.
 
