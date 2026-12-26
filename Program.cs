@@ -79,7 +79,7 @@ static class Store
 // Window size and position and folded categories, kept between runs in layout.json.
 public class WindowLayout
 {
-    public int[]? Bounds { get; set; } // x, y, width, height of the restored (not maximized) window
+    public int[]? Window { get; set; } // x, y, width, height when not maximized. 1.x called it Bounds: ignored, as those sizes are small for the 2.0 design
     public bool Maximized { get; set; }
     public string[] Collapsed { get; set; } = [];
 
@@ -257,7 +257,8 @@ class MainForm : Form
         Text = "Remote Desktop Connections";
         if (typeof(MainForm).Assembly.GetManifestResourceStream("app.ico") is { } ico) Icon = new Icon(ico);
         int S(int v) => v * DeviceDpi / 96;
-        Size = new Size(S(780), S(500));
+        var screen = Screen.PrimaryScreen!.WorkingArea;
+        Size = new Size(Math.Min(S(960), screen.Width), Math.Min(S(640), screen.Height));
         MinimumSize = new Size(S(480), S(280));
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Theme.Current.Back;
@@ -303,7 +304,7 @@ class MainForm : Form
         layoutPath = Path.Combine(Path.GetDirectoryName(path)!, "layout.json");
         layout = Store.LoadLayout(layoutPath);
         collapsed = new(layout.Collapsed, StringComparer.CurrentCultureIgnoreCase);
-        if (layout.Bounds is [var x, var y, var w, var h] && WindowLayout.OnScreen(new(x, y, w, h), Screen.AllScreens.Select(s => s.WorkingArea)))
+        if (layout.Window is [var x, var y, var w, var h] && WindowLayout.OnScreen(new(x, y, w, h), Screen.AllScreens.Select(s => s.WorkingArea)))
         {
             StartPosition = FormStartPosition.Manual;
             Bounds = new(x, y, w, h);
@@ -415,7 +416,7 @@ class MainForm : Form
     void SaveLayout()
     {
         var b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
-        layout.Bounds = [b.X, b.Y, b.Width, b.Height];
+        layout.Window = [b.X, b.Y, b.Width, b.Height];
         layout.Maximized = WindowState == FormWindowState.Maximized;
         layout.Collapsed = [.. collapsed];
         try { Store.Save(layoutPath, layout); }
@@ -626,12 +627,12 @@ static class SelfTest
             Check(Show([], "", nas) == "NAS", "no headings until a category is used");
             Check(Show(["Work"], "corp 0.5", web, nas) == "[Work 1]|Web" && Show([], "work", web, nas) == "[Work 1]|Web" && Show([], "nope", web, nas) == "", "search finds folded connections, by any field");
             var layoutFile = path + ".layout";
-            Store.Save(layoutFile, new WindowLayout { Bounds = [10, 20, 700, 500], Maximized = true, Collapsed = ["Work"] });
-            Check(Store.LoadLayout(layoutFile) is { Bounds: [10, 20, 700, 500], Maximized: true, Collapsed: ["Work"] }, "layout round-trip");
+            Store.Save(layoutFile, new WindowLayout { Window = [10, 20, 700, 500], Maximized = true, Collapsed = ["Work"] });
+            Check(Store.LoadLayout(layoutFile) is { Window: [10, 20, 700, 500], Maximized: true, Collapsed: ["Work"] }, "layout round-trip");
             File.WriteAllText(layoutFile, "{\"Bounds\": [1, 2, 700, 500], \"Columns\": [1, 2, 3], \"Collapsed\": [\"Work\"]}");
-            Check(Store.LoadLayout(layoutFile) is { Bounds: [1, 2, 700, 500], Collapsed: ["Work"] }, "layout from 1.x still loads");
+            Check(Store.LoadLayout(layoutFile) is { Window: null, Collapsed: ["Work"] }, "1.x layout keeps folded categories but not the size");
             File.WriteAllText(layoutFile, "{oops");
-            Check(Store.LoadLayout(layoutFile) is { Bounds: null, Collapsed: [] }, "unreadable layout falls back to defaults");
+            Check(Store.LoadLayout(layoutFile) is { Window: null, Collapsed: [] }, "unreadable layout falls back to defaults");
             File.Delete(layoutFile);
             Rectangle[] screens = [new(0, 0, 2560, 1400), new(0, -1080, 2560, 1040)];
             Check(WindowLayout.OnScreen(new(100, 100, 640, 400), screens) && WindowLayout.OnScreen(new(100, -900, 640, 400), screens), "window on a screen restored");
