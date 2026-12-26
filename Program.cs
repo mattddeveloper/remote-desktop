@@ -528,68 +528,78 @@ class MainForm : Form
     }
 }
 
-static class EditDialog
+class EditDialog : Dialog
 {
-    public static bool Show(IWin32Window owner, Connection c, string title, string[] categories)
-    {
-        using var f = new Form
-        {
-            Text = title, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
-            StartPosition = FormStartPosition.CenterParent, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(10),
-        };
-        var grid = new TableLayoutPanel { ColumnCount = 2, AutoSize = true };
+    readonly TextFrame name, host, user, pass, category;
 
-        TextBox Field(string label, string value, bool secret = false)
-        {
-            var tb = new TextBox { Text = value, Width = 280, UseSystemPasswordChar = secret };
-            grid.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left });
-            grid.Controls.Add(tb);
-            return tb;
-        }
+    EditDialog(Connection c, string title, string[] categories) : base(title)
+    {
+        StartPosition = FormStartPosition.CenterParent;
 
         string current;
         try { current = Secret.Unprotect(c.Password); }
         catch (Exception ex) when (ex is CryptographicException or FormatException) { current = ""; }
 
-        var name = Field("&Name:", c.Name);
-        var host = Field("&Host (name or name:port):", c.Host);
-        var user = Field("&User (DOMAIN\\user or user@domain):", c.Username);
-        var pass = Field("&Password:", current, secret: true);
-        var category = new ComboBox { Width = 280 }; // pick an existing category or type a new one
-        category.Items.AddRange(categories);
-        category.Text = c.Category;
-        grid.Controls.Add(new Label { Text = "&Category (optional):", AutoSize = true, Anchor = AnchorStyles.Left });
-        grid.Controls.Add(category);
+        name = Field("&Name", "", c.Name);
+        host = Field("&Host", "name or name:port", c.Host);
+        user = Field("&User", @"DOMAIN\user or user@domain", c.Username);
+        pass = Field("&Password", "", current);
+        pass.Box.UseSystemPasswordChar = true;
 
-        var ok = new Button { Text = "OK", DialogResult = DialogResult.OK };
-        var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
-        var buttons = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, AutoSize = true, Dock = DockStyle.Fill };
-        buttons.Controls.Add(cancel);
-        buttons.Controls.Add(ok);
-        grid.Controls.Add(buttons);
-        grid.SetColumnSpan(buttons, 2);
-        f.Controls.Add(grid);
-        f.AcceptButton = ok;
-        f.CancelButton = cancel;
-        f.FormClosing += (_, e) =>
+        // Type a new category or pick an existing one from the arrow (or Alt+Down).
+        var pick = categories.Length == 0 ? null : new RoundButton("", Look.Link, Draw.Unfolded) { AccessibleName = "Choose a category", TabStop = false };
+        category = Field("&Category", "optional", c.Category, pick);
+        if (pick is not null)
         {
-            if (f.DialogResult == DialogResult.OK && (name.Text.Trim().Length == 0 || host.Text.Trim().Length == 0))
-            {
-                Msg.Tell(f, "Name and host are required.", title, MessageBoxIcon.Warning);
-                e.Cancel = true;
-            }
-        };
+            var menu = new ContextMenuStrip();
+            foreach (var k in categories) menu.Items.Add(new ToolStripMenuItem(k.Replace("&", "&&"), null, (_, _) => { category.Box.Text = k; category.Box.Focus(); category.Box.SelectAll(); }));
+            void Open() => menu.Show(category, new Point(0, category.Height));
+            pick.Click += (_, _) => Open();
+            category.Box.KeyDown += (_, e) => { if (e.KeyData == (Keys.Alt | Keys.Down)) { e.SuppressKeyPress = true; Open(); } };
+            category.Box.AutoCompleteCustomSource.AddRange(categories);
+            category.Box.AutoCompleteSource = AutoCompleteSource.CustomSource;
+            category.Box.AutoCompleteMode = AutoCompleteMode.Append;
+            Disposed += (_, _) => menu.Dispose();
+        }
+        Y += S(6);
+        Finish("Save", "Cancel");
+    }
 
+    TextFrame Field(string label, string hint, string value, Control? end = null)
+    {
+        int width = S(Wide - 2 * Edge);
+        var l = new Label { Text = label, Font = Draw.Heading, AutoSize = true, Location = new(S(Edge - 2), Y) };
+        Controls.Add(l);
+        if (hint.Length > 0) Controls.Add(new Label { Text = hint, Font = Draw.Small, ForeColor = Theme.Current.Sub, AutoSize = true, Location = new(l.Right + S(4), Y), UseMnemonic = false });
+        var frame = new TextFrame(label.Replace("&", "") + (hint.Length > 0 ? $", {hint}" : ""), end: end) { Bounds = new(S(Edge), Y + S(20), width, S(34)) };
+        frame.Box.Text = value;
+        Controls.Add(frame);
+        Y += S(66);
+        return frame;
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        base.OnFormClosing(e);
+        if (DialogResult != DialogResult.OK) return;
+        if (new[] { name, host }.FirstOrDefault(f => f.Box.Text.Trim().Length == 0) is not { } missing) return;
+        e.Cancel = true;
+        Msg.Tell(this, "Name and host are required.", Text, MessageBoxIcon.Warning);
+        missing.Box.Focus();
+    }
+
+    public static bool Show(IWin32Window owner, Connection c, string title, string[] categories)
+    {
+        using var f = new EditDialog(c, title, categories);
         if (f.ShowDialog(owner) != DialogResult.OK) return false;
-        c.Name = name.Text.Trim();
-        c.Host = host.Text.Trim();
-        c.Username = user.Text.Trim();
-        c.Password = Secret.Protect(pass.Text); // not trimmed: spaces can be part of a password
-        c.Category = category.Text.Trim();
+        c.Name = f.name.Box.Text.Trim();
+        c.Host = f.host.Box.Text.Trim();
+        c.Username = f.user.Box.Text.Trim();
+        c.Password = Secret.Protect(f.pass.Box.Text); // not trimmed: spaces can be part of a password
+        c.Category = f.category.Box.Text.Trim();
         return true;
     }
 }
-
 static class SelfTest
 {
     static void Check(bool ok, string what) { if (!ok) throw new Exception("FAILED: " + what); }
