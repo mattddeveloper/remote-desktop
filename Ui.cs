@@ -279,3 +279,98 @@ class TextFrame : Panel
         if (icon.Length > 0) Draw.Icon(e.Graphics, icon, t.Sub, new(S(8), 0, S(20), Height));
     }
 }
+
+// A small window in the app's style. Content is stacked downwards from Y; Finish adds the buttons and sets the size.
+class Dialog : Form
+{
+    protected const int Wide = 400, Edge = 20; // before display scaling
+    protected int Y;
+
+    protected int S(int v) => v * DeviceDpi / 96;
+
+    protected Dialog(string title)
+    {
+        Text = title;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = MinimizeBox = ShowInTaskbar = false;
+        BackColor = Theme.Current.Back;
+        ForeColor = Theme.Current.Text;
+        Font = Draw.Body;
+        Y = S(Edge);
+    }
+
+    // Enter presses ok; Esc presses cancel, or ok when there's nothing to cancel.
+    protected void Finish(string ok, string? cancel)
+    {
+        int x = S(Wide - Edge);
+        RoundButton Add(string text, Look look, DialogResult result)
+        {
+            int w = Math.Max(S(88), TextRenderer.MeasureText(text, Draw.Body).Width + S(24));
+            var b = new RoundButton(text, look) { DialogResult = result, Bounds = new(x - w, Y, w, S(34)) };
+            x -= w + S(10);
+            return b;
+        }
+        var no = cancel is null ? null : Add(cancel, Look.Secondary, DialogResult.Cancel);
+        var yes = Add(ok, Look.Primary, DialogResult.OK);
+        Controls.Add(yes);
+        if (no is not null) Controls.Add(no);
+        AcceptButton = yes;
+        CancelButton = no ?? yes;
+        ClientSize = new(S(Wide), Y + S(34 + Edge));
+    }
+}
+
+// Message boxes in the app's style. Like Windows' own: they play the matching sound, and Ctrl+C copies the text.
+class Msg : Dialog
+{
+    class WrapLabel : Label // also breaks long words, such as file paths
+    {
+        public const TextFormatFlags Flags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+        protected override void OnPaint(PaintEventArgs e) => TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ForeColor, Flags);
+    }
+
+    static readonly Font BigIcons = new("Segoe MDL2 Assets", 18f);
+
+    Msg(string text, string title, MessageBoxIcon icon, string ok, string? cancel) : base(title)
+    {
+        var (glyph, color) = icon switch
+        {
+            MessageBoxIcon.Error => ("\uEA39", Theme.Current.Error),
+            MessageBoxIcon.Warning => ("\uE7BA", Theme.Current.Warn),
+            MessageBoxIcon.Question => ("\uE897", Theme.Current.Link),
+            _ => ("\uE946", Theme.Current.Link),
+        };
+        int left = S(Edge + 42), width = S(Wide - Edge) - left;
+        var size = TextRenderer.MeasureText(text, Draw.Body, new(width, int.MaxValue), WrapLabel.Flags);
+        int height = Math.Max(size.Height + S(2), S(30));
+        Controls.Add(new Label { Text = glyph, Font = BigIcons, ForeColor = color, Bounds = new(S(Edge - 4), Y - S(2), S(38), S(34)), AccessibleName = icon.ToString() });
+        Controls.Add(new WrapLabel { Text = text, Bounds = new(left, Y + (size.Height < S(24) ? S(4) : 0), width, height) });
+        Y += height + S(20);
+        Finish(ok, cancel);
+        AccessibleRole = AccessibleRole.Alert; // screen readers read the message out
+        AccessibleDescription = text;
+        KeyPreview = true;
+        KeyDown += (_, e) => { if (e.KeyData == (Keys.Control | Keys.C)) Clipboard.SetText($"{title}\n\n{text}"); };
+        Shown += (_, _) => (icon switch
+        {
+            MessageBoxIcon.Error => System.Media.SystemSounds.Hand,
+            MessageBoxIcon.Warning => System.Media.SystemSounds.Exclamation,
+            MessageBoxIcon.Question => System.Media.SystemSounds.Question,
+            _ => System.Media.SystemSounds.Asterisk,
+        }).Play();
+    }
+
+    static bool Open(Msg m, IWin32Window? owner)
+    {
+        using (m)
+        {
+            m.StartPosition = owner is null ? FormStartPosition.CenterScreen : FormStartPosition.CenterParent;
+            m.ShowInTaskbar = owner is null; // shown before the main window exists, so it needs its own button
+            return m.ShowDialog(owner) == DialogResult.OK;
+        }
+    }
+
+    public static void Tell(IWin32Window? owner, string text, string title, MessageBoxIcon icon) => Open(new(text, title, icon, "OK", null), owner);
+
+    public static bool Ask(IWin32Window owner, string text, string title, string yes, string no) => Open(new(text, title, MessageBoxIcon.Question, yes, no), owner);
+}

@@ -351,8 +351,8 @@ class MainForm : Form
             // Keep the unreadable file so the next save can't silently wipe the user's connections.
             var bak = $"{path}.corrupt-{DateTime.Now:yyyyMMdd-HHmmss}";
             File.Copy(path, bak);
-            MessageBox.Show($"Couldn't read {path}:\n{ex.Message}\n\nA copy was saved as {bak}.\nStarting with an empty list.",
-                "Remote Desktop Connections", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            Msg.Tell(null, $"Couldn't read {path}:\n{ex.Message}\n\nA copy was saved as {bak}.\nStarting with an empty list.",
+                "Remote Desktop Connections", MessageBoxIcon.Warning);
             return [];
         }
     }
@@ -425,7 +425,7 @@ class MainForm : Form
     void Save()
     {
         try { Store.Save(path, items); }
-        catch (Exception ex) { MessageBox.Show(this, $"Couldn't save {path}:\n{ex.Message}", Text, MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        catch (Exception ex) { Msg.Tell(this, $"Couldn't save {path}:\n{ex.Message}", Text, MessageBoxIcon.Error); }
         Reload();
     }
 
@@ -447,7 +447,7 @@ class MainForm : Form
     void Delete()
     {
         if (Selected is not { } c) return;
-        if (MessageBox.Show(this, $"Delete \"{c.Name}\"?", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        if (!Msg.Ask(this, $"Delete \"{c.Name}\"?", Text, "Delete", "Cancel")) return;
         items.Remove(c);
         CredMan.Delete(CredMan.Target(c.Host));
         Save();
@@ -479,18 +479,18 @@ class MainForm : Form
             var latest = await Updater.GetLatest();
             if (latest.Version <= Updater.Current)
             {
-                MessageBox.Show(this, $"You're up to date (version {Updater.Current.ToString(3)}).", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                Msg.Tell(this, $"You're up to date (version {Updater.Current.ToString(3)}).", title, MessageBoxIcon.Information);
                 return;
             }
-            if (MessageBox.Show(this, $"Version {latest.Version} is available. You have {Updater.Current.ToString(3)}.\n\nDownload it and restart the app now?",
-                title, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (!Msg.Ask(this, $"Version {latest.Version} is available. You have {Updater.Current.ToString(3)}.\n\nDownload it and restart the app now?",
+                title, "Update now", "Not now")) return;
             Busy("Downloading update...");
             await Updater.InstallAndRestart(latest);
         }
         catch (Exception ex)
         {
             var why = ex is OperationCanceledException ? "GitHub took too long to respond." : ex.Message;
-            MessageBox.Show(this, $"Couldn't update:\n{why}", title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            Msg.Tell(this, $"Couldn't update:\n{why}", title, MessageBoxIcon.Error);
         }
         finally { Busy(null); list.Focus(); }
     }
@@ -504,8 +504,8 @@ class MainForm : Form
             try { pw = Secret.Unprotect(c.Password); }
             catch (Exception ex) when (ex is CryptographicException or FormatException)
             {
-                MessageBox.Show(this, "Couldn't decrypt the saved password. It was probably saved by a different Windows user or PC.\n\nEdit the connection and enter the password again.",
-                    Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Msg.Tell(this, "Couldn't decrypt the saved password. It was probably saved by a different Windows user or PC.\n\nEdit the connection and enter the password again.",
+                    Text, MessageBoxIcon.Warning);
                 return;
             }
             if (c.Username.Length > 0 && pw.Length > 0)
@@ -521,10 +521,10 @@ class MainForm : Form
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == CredMan.ERROR_BAD_USERNAME)
         {
-            MessageBox.Show(this, $"Windows won't save the username \"{c.Username}\".\n\nFor a local account on the remote PC, use SERVERNAME\\user instead of .\\user.",
-                Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            Msg.Tell(this, $"Windows won't save the username \"{c.Username}\".\n\nFor a local account on the remote PC, use SERVERNAME\\user instead of .\\user.",
+                Text, MessageBoxIcon.Warning);
         }
-        catch (Exception ex) { MessageBox.Show(this, $"Couldn't connect:\n{ex.Message}", Text, MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        catch (Exception ex) { Msg.Tell(this, $"Couldn't connect:\n{ex.Message}", Text, MessageBoxIcon.Error); }
     }
 }
 
@@ -575,7 +575,7 @@ static class EditDialog
         {
             if (f.DialogResult == DialogResult.OK && (name.Text.Trim().Length == 0 || host.Text.Trim().Length == 0))
             {
-                MessageBox.Show(f, "Name and host are required.", title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Msg.Tell(f, "Name and host are required.", title, MessageBoxIcon.Warning);
                 e.Cancel = true;
             }
         };
